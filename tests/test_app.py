@@ -1,8 +1,12 @@
+import sqlite3
 from pathlib import Path
 
+import pytest
+
 from monkey.ai_provider import ChatRequest, ChatResponse
-from monkey.app import run_cli
+from monkey.app import _create_module_registry, run_cli
 from monkey.config import AppConfig
+from monkey.module_registry import ModuleLifecycleState
 from monkey.skill_manager import SkillManager
 
 
@@ -131,6 +135,80 @@ def test_cli_module_list_show_enable_disable_and_unknown_id(
         "Module 'mock_hardware_monitor' is disabled." == line for line in output
     )
     assert any("Module error: Module 'missing_module' is not registered." == line for line in output)
+
+
+def test_jobhunter_is_registered_inactive_until_explicitly_enabled(
+    tmp_path: Path,
+) -> None:
+    config = AppConfig(data_dir=tmp_path)
+    registry = _create_module_registry(config)
+    status = registry.get_status("jobhunter", check_health=False)
+
+    assert status.state is ModuleLifecycleState.DISCOVERED
+    assert not status.enabled
+    assert not (tmp_path / "jobhunter").exists()
+
+    enabled = registry.enable_module("jobhunter")
+
+    assert enabled.state is ModuleLifecycleState.ACTIVE
+    assert (tmp_path / "jobhunter" / "candidate_profile.md").is_file()
+    assert (tmp_path / "jobhunter" / "jobhunter.sqlite3").is_file()
+
+    registry.disable_module("jobhunter")
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected_import_count"),
+    [("n", 0), ("yes", 1)],
+)
+def test_jobhunter_cli_profile_import_requires_explicit_confirmation(
+    tmp_path: Path,
+    answer: str,
+    expected_import_count: int,
+) -> None:
+    commands = iter(
+        [
+            "modules enable jobhunter",
+            "jobhunter profile import",
+            answer,
+            "exit",
+        ]
+    )
+    output: list[str] = []
+    prompts: list[str] = []
+
+    def input_fn(prompt: str) -> str:
+        prompts.append(prompt)
+        response = next(commands)
+        if prompt == "monkey> " and response == "jobhunter profile import":
+            (tmp_path / "jobhunter" / "candidate_profile.md").write_text(
+                "# Candidate Profile\n\n"
+                "## Personal Information\n"
+                "- **Full name:** Example Candidate\n",
+                encoding="utf-8",
+            )
+        return response
+
+    assert run_cli(
+        AppConfig(data_dir=tmp_path),
+        input_fn=input_fn,
+        output_fn=output.append,
+    ) == 0
+
+    assert any("Candidate profile import preview" in line for line in output)
+    assert any(
+        "Import this profile snapshot into the local database? [y/N] " == prompt
+        for prompt in prompts
+    )
+    database_path = tmp_path / "jobhunter" / "jobhunter.sqlite3"
+    with sqlite3.connect(database_path) as connection:
+        assert connection.execute(
+            "SELECT COUNT(*) FROM profile_imports"
+        ).fetchone()[0] == expected_import_count
+    if answer == "n":
+        assert any("database was not changed" in line for line in output)
+    else:
+        assert any("Profile imported as version" in line for line in output)
 
 
 def test_cli_model_configuration_and_ollama_listing(

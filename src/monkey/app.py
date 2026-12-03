@@ -1,6 +1,7 @@
 """MONKEY application lifecycle and command-line interface."""
 
 import logging
+import sqlite3
 import sys
 from collections.abc import Callable
 from dataclasses import replace
@@ -15,7 +16,11 @@ from monkey.module_registry import (
     ModuleRegistry,
     ModuleRegistryError,
 )
-from monkey.modules import MockHardwareMonitor
+from monkey.modules import JobHunter, MockHardwareMonitor
+from monkey.modules.jobhunter import (
+    ProfileImportError,
+    ProfileImportPreview,
+)
 from monkey.ollama_provider import OllamaProvider
 from monkey.skill_manager import (
     SkillError,
@@ -33,6 +38,7 @@ from monkey.tooling import (
 _HELP = (
     "Commands: help, status, exit, "
     "skills list|show|enable|disable, modules list|show|enable|disable, "
+    "jobhunter profile preview|import, "
     "chat, ollama status|models, model show|set <name>"
 )
 
@@ -80,6 +86,19 @@ def run_cli(
                     output_fn(f"Module registry error: {error}")
                     continue
             _run_module_command(command, module_registry, output_fn)
+        elif command == "jobhunter" or command.startswith("jobhunter "):
+            if module_registry is None:
+                try:
+                    module_registry = _create_module_registry(config)
+                except (ModuleRegistryError, OSError) as error:
+                    output_fn(f"Module registry error: {error}")
+                    continue
+            _run_jobhunter_command(
+                command,
+                module_registry,
+                input_fn,
+                output_fn,
+            )
         elif command == "ollama status":
             try:
                 provider = provider_factory(config)
@@ -130,7 +149,9 @@ def run_cli(
 
 def _create_module_registry(config: AppConfig) -> ModuleRegistry:
     registry = ModuleRegistry(config.data_dir)
-    registry.discover([MockHardwareMonitor()])
+    registry.discover(
+        [MockHardwareMonitor(), JobHunter(config.data_dir)]
+    )
     registry.restore_enabled_modules()
     return registry
 
@@ -362,6 +383,144 @@ def _run_module_command(
     output_fn(
         "Usage: modules list | modules show <module_id> | "
         "modules enable <module_id> | modules disable <module_id>"
+    )
+
+
+def _run_jobhunter_command(
+    command: str,
+    registry: ModuleRegistry,
+    input_fn: Callable[[str], str],
+    output_fn: Callable[[str], None],
+) -> None:
+    parts = command.split()
+    if parts != ["jobhunter", "profile", "preview"] and parts != [
+        "jobhunter",
+        "profile",
+        "import",
+    ]:
+        output_fn(
+            "Usage: jobhunter profile preview | jobhunter profile import"
+        )
+        return
+
+    try:
+        status = registry.get_status("jobhunter", check_health=False)
+    except ModuleRegistryError as error:
+        output_fn(f"JobHunter error: {error}")
+        return
+    if status.state is not ModuleLifecycleState.ACTIVE:
+        output_fn(
+            "JobHunter is inactive. Run 'modules enable jobhunter' first."
+        )
+        return
+
+    module = registry.get_module("jobhunter")
+    if not isinstance(module, JobHunter):
+        output_fn("JobHunter error: the registered module has an invalid type.")
+        return
+
+    try:
+        preview = module.preview_profile_import()
+    except (
+        ProfileImportError,
+        OSError,
+        UnicodeError,
+        ValueError,
+        sqlite3.Error,
+    ) as error:
+        output_fn(f"Profile preview failed: {_safe_cli_text(str(error))}")
+        return
+
+    _display_profile_import_preview(preview, output_fn)
+    if parts[2] == "preview":
+        return
+    if preview.unchanged:
+        return
+
+    try:
+        answer = input_fn(
+            "Import this profile snapshot into the local database? [y/N] "
+        )
+    except (EOFError, KeyboardInterrupt):
+        output_fn("Profile import cancelled; the database was not changed.")
+        return
+    if answer.strip().lower() not in {"y", "yes"}:
+        output_fn("Profile import cancelled; the database was not changed.")
+        return
+
+    try:
+        result = module.commit_profile_import(preview, confirmed=True)
+    except (
+        ProfileImportError,
+        OSError,
+        UnicodeError,
+        ValueError,
+        sqlite3.Error,
+    ) as error:
+        output_fn(f"Profile import failed: {_safe_cli_text(str(error))}")
+        return
+    if result is None:
+        output_fn("No database changes were needed.")
+    elif result.reactivated:
+        output_fn(f"Previously imported profile version {result.import_id} restored.")
+    else:
+        output_fn(f"Profile imported as version {result.import_id}.")
+
+
+def _display_profile_import_preview(
+    preview: ProfileImportPreview,
+    output_fn: Callable[[str], None],
+) -> None:
+    output_fn("Candidate profile import preview")
+    output_fn(f"SHA-256: {preview.content_hash}")
+    if preview.unchanged:
+        output_fn("No changes: this exact profile version is already active.")
+        return
+
+    added = [change for change in preview.changes if change.kind == "added"]
+    changed = [change for change in preview.changes if change.kind == "changed"]
+    removed = [change for change in preview.changes if change.kind == "removed"]
+    output_fn(
+        f"Structured facts: {len(added)} added, {len(changed)} changed, "
+        f"{len(removed)} removed."
+    )
+    for change in added:
+        output_fn(f"+ {change.key}: {change.current!r}")
+    for change in changed:
+        output_fn(
+            f"~ {change.key}: {change.previous!r} -> {change.current!r}"
+        )
+    for change in removed:
+        output_fn(f"- {change.key}: {change.previous!r}")
+
+    if preview.source_section_changes:
+        output_fn(
+            "Markdown sections whose source text changes "
+            "(the complete source is retained):"
+        )
+        for change in preview.source_section_changes:
+            output_fn(f"- {change.kind}: {change.key}")
+    if preview.unsupported_sections:
+        output_fn("Unsupported sections will be retained verbatim:")
+        for heading in preview.unsupported_sections:
+            output_fn(f"- {_safe_cli_text(heading)}")
+    if preview.warnings:
+        output_fn("Parser warnings:")
+        for warning in preview.warnings:
+            output_fn(f"- {_safe_cli_text(warning)}")
+    output_fn(
+        "The original Markdown is stored as an import snapshot; it is not "
+        "executed or used as model instructions."
+    )
+
+
+def _safe_cli_text(value: str) -> str:
+    """Escape terminal control characters in user-authored profile text."""
+    return "".join(
+        character
+        if character.isprintable()
+        else f"\\u{ord(character):04x}"
+        for character in value
     )
 
 

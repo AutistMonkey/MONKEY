@@ -16,8 +16,9 @@ tool catalog. Configuration, logs, skill/module state, audit records, and
 installed skills live in a per-user local application-data directory.
 `MONKEY_HOME` can override that location for development or tests.
 
-No runtime third-party dependencies are required. Configuration uses TOML
-and state uses JSON through Python's standard library. Skills contain a
+No runtime third-party dependencies are required. Configuration uses TOML,
+registry state uses JSON, and JobHunter uses SQLite through Python's standard
+library. Skills contain a
 `manifest.toml` and `SKILL.md`; MONKEY validates and displays their
 instructions, but does not execute skill code or commands. Example skills
 ship separately from user-installed skills under
@@ -61,6 +62,8 @@ modules list
 modules show <module_id>
 modules enable <module_id>
 modules disable <module_id>
+jobhunter profile preview
+jobhunter profile import
 chat
 ollama status
 ollama models
@@ -155,14 +158,22 @@ separate from initialization and activation. Built-in modules are wired
 explicitly by the CLI. The example Mock Hardware Monitor returns fixed
 simulated metrics and reads no sensors.
 
+JobHunter is registered explicitly but remains inactive until enabled. Its
+module-owned SQLite database is initialized only when enabled. Use
+`jobhunter profile preview` to review a deterministic import from the fixed
+`jobhunter/candidate_profile.md` file, then `jobhunter profile import` to
+review and explicitly confirm it. Imports are versioned, preserve the full
+Markdown source, and do not call the model. Job discovery, evaluation, and
+application-management operations are not implemented yet.
+
 See the [module-authoring guide](docs/module-authoring.md) for the interface,
 lifecycle states, and explicit registration pattern. The registry persists
 enable intent atomically. On startup, the CLI restores only modules that
 were previously enabled; transient lifecycle states are not persisted.
 
-The current scope does not include SQLite, GitHub skill downloads, persistent
-conversation history, arbitrary tool execution, real hardware monitoring, or
-JobHunter.
+The current scope does not include GitHub skill downloads, persistent
+conversation history, arbitrary tool execution, real hardware monitoring,
+JobHunter operations, job discovery, or application workflows.
 
 See [ROADMAP.md](ROADMAP.md) for milestone status and known limitations.
 

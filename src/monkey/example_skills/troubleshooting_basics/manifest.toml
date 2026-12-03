@@ -1,0 +1,7 @@
+id = "troubleshooting_basics"
+name = "Troubleshooting Basics"
+version = "1.0.0"
+description = "A cautious, structured approach to troubleshooting."
+author = "MONKEY"
+permissions = []
+capabilities = []

@@ -1,0 +1,399 @@
+from pathlib import Path
+
+from monkey.ai_provider import ChatRequest, ChatResponse
+from monkey.app import run_cli
+from monkey.config import AppConfig
+from monkey.skill_manager import SkillManager
+
+
+def create_cli_skill(directory: Path, permissions: str = "[]") -> Path:
+    directory.mkdir(parents=True)
+    (directory / "manifest.toml").write_text(
+        "\n".join(
+            [
+                'id = "cli_skill"',
+                'name = "CLI Skill"',
+                'version = "1.0.0"',
+                'description = "A CLI test skill."',
+                f"permissions = {permissions}",
+                "capabilities = []",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    (directory / "SKILL.md").write_text("# CLI Skill\nInstructions.\n", encoding="utf-8")
+    return directory
+
+
+def test_cli_handles_help_status_and_exit(tmp_path: Path) -> None:
+    commands = iter(["help", "status", "exit"])
+    output: list[str] = []
+
+    exit_code = run_cli(
+        AppConfig(data_dir=tmp_path),
+        input_fn=lambda _prompt: next(commands),
+        output_fn=output.append,
+    )
+
+    assert exit_code == 0
+    assert any("Commands: help, status, exit" in line for line in output)
+    assert any(str(tmp_path) in line for line in output)
+
+
+def test_cli_exits_cleanly_on_eof(tmp_path: Path) -> None:
+    output: list[str] = []
+
+    def end_input(_prompt: str) -> str:
+        raise EOFError
+
+    assert run_cli(
+        AppConfig(data_dir=tmp_path),
+        input_fn=end_input,
+        output_fn=output.append,
+    ) == 0
+    assert output[-1] == ""
+
+
+def test_cli_skill_list_show_enable_and_disable(tmp_path: Path) -> None:
+    commands = iter(
+        [
+            "skills list",
+            "skills show system_information",
+            "skills enable system_information",
+            "skills disable system_information",
+            "exit",
+        ]
+    )
+    output: list[str] = []
+
+    assert run_cli(
+        AppConfig(data_dir=tmp_path),
+        input_fn=lambda _prompt: next(commands),
+        output_fn=output.append,
+    ) == 0
+
+    assert any("system_information - System Information" in line for line in output)
+    assert any("Instructions:" == line for line in output)
+    assert any("Skill 'system_information' is now enabled." == line for line in output)
+    assert any("Skill 'system_information' is now disabled." == line for line in output)
+
+
+def test_cli_prompts_before_enabling_permission_request(tmp_path: Path) -> None:
+    manager = SkillManager(tmp_path)
+    source = create_cli_skill(
+        tmp_path / "source", permissions='["system_info.read"]'
+    )
+    manager.install_skill(source)
+    commands = iter(["skills enable cli_skill", "yes", "exit"])
+    output: list[str] = []
+
+    assert run_cli(
+        AppConfig(data_dir=tmp_path),
+        input_fn=lambda _prompt: next(commands),
+        output_fn=output.append,
+    ) == 0
+
+    assert any("Explicit approval is required." in line for line in output)
+    assert any("Skill 'cli_skill' is now enabled." == line for line in output)
+
+
+def test_cli_module_list_show_enable_disable_and_unknown_id(
+    tmp_path: Path,
+) -> None:
+    commands = iter(
+        [
+            "help",
+            "modules list",
+            "modules show mock_hardware_monitor",
+            "modules enable mock_hardware_monitor",
+            "modules show mock_hardware_monitor",
+            "modules disable mock_hardware_monitor",
+            "modules enable missing_module",
+            "quit",
+        ]
+    )
+    output: list[str] = []
+
+    assert run_cli(
+        AppConfig(data_dir=tmp_path),
+        input_fn=lambda _prompt: next(commands),
+        output_fn=output.append,
+    ) == 0
+
+    assert any("modules list|show|enable|disable" in line for line in output)
+    assert any("mock_hardware_monitor - Mock Hardware Monitor" in line for line in output)
+    assert any("Lifecycle: DISCOVERED" == line for line in output)
+    assert any("Health: healthy" == line for line in output)
+    assert any(
+        "Module 'mock_hardware_monitor' is active." == line for line in output
+    )
+    assert any(
+        "Module 'mock_hardware_monitor' is disabled." == line for line in output
+    )
+    assert any("Module error: Module 'missing_module' is not registered." == line for line in output)
+
+
+def test_cli_model_configuration_and_ollama_listing(
+    tmp_path: Path, monkeypatch: object
+) -> None:
+    config = AppConfig(data_dir=tmp_path)
+    calls: list[tuple[str, float]] = []
+
+    class Response:
+        def __enter__(self) -> "Response":
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return b'{"models":[{"name":"qwen-local:latest"}]}'
+
+    def fake_open(request: object, timeout: float) -> Response:
+        calls.append((request.full_url, timeout))
+        return Response()
+
+    class FakeOpener:
+        def open(self, request: object, timeout: float) -> Response:
+            return fake_open(request, timeout)
+
+    monkeypatch.setattr(
+        "monkey.ollama_provider.build_opener",
+        lambda *_handlers: FakeOpener(),
+    )
+    commands = iter(
+        [
+            "ollama status",
+            "ollama models",
+            "model set Qwen3:8B-Q4_K_M",
+            "model show",
+            "exit",
+        ]
+    )
+    output: list[str] = []
+
+    assert run_cli(
+        config,
+        input_fn=lambda _prompt: next(commands),
+        output_fn=output.append,
+    ) == 0
+
+    assert "Ollama is available at http://127.0.0.1:11434." in output
+    assert "qwen-local:latest" in output
+    assert "Configured model 'Qwen3:8B-Q4_K_M'." in "\n".join(output)
+    assert "Qwen3:8B-Q4_K_M" in (tmp_path / "config.toml").read_text(
+        encoding="utf-8"
+    )
+    assert len(calls) == 2
+
+
+def test_cli_chat_uses_session_and_supports_clear_and_back(tmp_path: Path) -> None:
+    class FakeProvider:
+        model = "qwen-local:latest"
+
+        def __init__(self, _config: AppConfig) -> None:
+            self.calls = 0
+            self.requests: list[ChatRequest] = []
+
+        def is_available(self) -> bool:
+            return True
+
+        def list_models(self) -> list[str]:
+            return [self.model]
+
+        def chat(self, request: ChatRequest) -> ChatResponse:
+            self.requests.append(request)
+            self.calls += 1
+            return ChatResponse(self.model, f"reply-{self.calls}")
+
+    commands = iter(
+        ["chat", "Hello MONKEY", "", "Second message", ":clear", "After clear", ":back", "exit"]
+    )
+    output: list[str] = []
+    providers: list[FakeProvider] = []
+
+    def factory(config: AppConfig) -> FakeProvider:
+        provider = FakeProvider(config)
+        providers.append(provider)
+        return provider
+
+    assert run_cli(
+        AppConfig(data_dir=tmp_path, ollama_model="qwen-local:latest"),
+        input_fn=lambda _prompt: next(commands),
+        output_fn=output.append,
+        provider_factory=factory,
+    ) == 0
+
+    assert "Enter a message, or use :back to return." in output
+    assert "Conversation history cleared." in output
+    assert len(providers[0].requests) == 3
+    assert [message.content for message in providers[0].requests[1].messages][-3:] == [
+        "Hello MONKEY",
+        "reply-1",
+        "Second message",
+    ]
+    assert providers[0].requests[2].messages[-1].content == "After clear"
+    assert providers[0].requests[2].messages[-2].role == "user"
+
+
+def test_cli_approval_prompt_shows_operation_and_exact_arguments(
+    tmp_path: Path,
+) -> None:
+    class FakeProvider:
+        model = "qwen-local:latest"
+
+        def __init__(self, _config: AppConfig) -> None:
+            self.calls = 0
+
+        def is_available(self) -> bool:
+            return True
+
+        def list_models(self) -> list[str]:
+            return [self.model]
+
+        def chat(self, _request: ChatRequest) -> ChatResponse:
+            self.calls += 1
+            if self.calls == 1:
+                return ChatResponse(
+                    self.model,
+                    '{"tool_call":{"operation":"mock_hardware_monitor.read_mock_metrics",'
+                    '"arguments":{}}}',
+                )
+            return ChatResponse(self.model, "These readings are simulated.")
+
+    commands = iter(["modules enable mock_hardware_monitor", "chat", "Read", "y", ":back", "exit"])
+    prompts: list[str] = []
+    output: list[str] = []
+
+    def input_fn(prompt: str) -> str:
+        prompts.append(prompt)
+        return next(commands)
+
+    assert run_cli(
+        AppConfig(data_dir=tmp_path, ollama_model="qwen-local:latest"),
+        input_fn=input_fn,
+        output_fn=output.append,
+        provider_factory=FakeProvider,
+    ) == 0
+
+    approval_prompt = next(prompt for prompt in prompts if "Approve operation?" in prompt)
+    assert "Module: mock_hardware_monitor" in approval_prompt
+    assert "Operation: mock_hardware_monitor.read_mock_metrics" in approval_prompt
+    assert "Description: Read simulated CPU/GPU metrics; does not access sensors." in approval_prompt
+    assert "Arguments: {}" in approval_prompt
+    assert "[y/N]" in approval_prompt
+    assert any("These readings are simulated." in line for line in output)
+
+
+def test_cli_chat_reports_unavailable_provider_without_breaking_commands(
+    tmp_path: Path,
+) -> None:
+    commands = iter(["chat", "status", "exit"])
+    output: list[str] = []
+
+    class OfflineProvider:
+        model = "qwen-local:latest"
+
+        def __init__(self, _config: AppConfig) -> None:
+            pass
+
+        def is_available(self) -> bool:
+            return False
+
+        def list_models(self) -> list[str]:
+            raise ConnectionError("Ollama offline")
+
+        def chat(self, _request: ChatRequest) -> ChatResponse:
+            raise AssertionError("Chat should not start while offline.")
+
+    assert run_cli(
+        AppConfig(data_dir=tmp_path, ollama_model="qwen-local:latest"),
+        input_fn=lambda _prompt: next(commands),
+        output_fn=output.append,
+        provider_factory=OfflineProvider,
+    ) == 0
+
+    assert any("Chat unavailable:" in line for line in output)
+    assert any("MONKEY is running." in line for line in output)
+
+
+def test_cli_chat_continues_when_module_registry_is_unavailable(
+    tmp_path: Path, monkeypatch: object
+) -> None:
+    class FakeProvider:
+        model = "qwen-local:latest"
+
+        def __init__(self, _config: AppConfig) -> None:
+            pass
+
+        def is_available(self) -> bool:
+            return True
+
+        def list_models(self) -> list[str]:
+            return [self.model]
+
+        def chat(self, request: ChatRequest) -> ChatResponse:
+            return ChatResponse(self.model, "Still available")
+
+    def fail_registry(_config: AppConfig) -> None:
+        raise OSError("module state unavailable")
+
+    monkeypatch.setattr("monkey.app._create_module_registry", fail_registry)
+    commands = iter(["chat", "Hello", ":back", "exit"])
+    output: list[str] = []
+
+    assert run_cli(
+        AppConfig(data_dir=tmp_path, ollama_model="qwen-local:latest"),
+        input_fn=lambda _prompt: next(commands),
+        output_fn=output.append,
+        provider_factory=FakeProvider,
+    ) == 0
+
+    assert any("Warning: module context unavailable:" in line for line in output)
+    assert "MONKEY> Still available" in output
+
+
+def test_cli_chat_history_does_not_leak_between_chat_sessions(
+    tmp_path: Path,
+) -> None:
+    class FakeProvider:
+        model = "qwen-local:latest"
+
+        def __init__(self, _config: AppConfig) -> None:
+            self.requests: list[ChatRequest] = []
+
+        def is_available(self) -> bool:
+            return True
+
+        def list_models(self) -> list[str]:
+            return [self.model]
+
+        def chat(self, request: ChatRequest) -> ChatResponse:
+            self.requests.append(request)
+            return ChatResponse(self.model, "reply")
+
+    commands = iter(["chat", "first secret", ":back", "chat", "second turn", ":back", "exit"])
+    providers: list[FakeProvider] = []
+    output: list[str] = []
+
+    def factory(config: AppConfig) -> FakeProvider:
+        provider = FakeProvider(config)
+        providers.append(provider)
+        return provider
+
+    assert run_cli(
+        AppConfig(data_dir=tmp_path, ollama_model="qwen-local:latest"),
+        input_fn=lambda _prompt: next(commands),
+        output_fn=output.append,
+        provider_factory=factory,
+    ) == 0
+
+    assert len(providers) == 2
+    assert providers[0].requests[0].messages[-1].content == "first secret"
+    assert [
+        message.content for message in providers[1].requests[0].messages
+    ][-1] == "second turn"
+    assert all(
+        message.content != "first secret"
+        for message in providers[1].requests[0].messages
+    )

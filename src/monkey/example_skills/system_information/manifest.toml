@@ -1,0 +1,7 @@
+id = "system_information"
+name = "System Information"
+version = "1.0.0"
+description = "A careful approach to basic system-information questions."
+author = "MONKEY"
+permissions = []
+capabilities = []

@@ -67,6 +67,8 @@ _EXECUTABLE_SUFFIXES = {
 }
 _MAX_MANIFEST_BYTES = 64 * 1024
 _MAX_INSTRUCTIONS_BYTES = 1024 * 1024
+_MAX_RESOURCE_BYTES = 64 * 1024
+_MAX_RESOURCES = 16
 
 
 def _is_link(path: Path) -> bool:
@@ -425,6 +427,82 @@ class SkillManager:
                 f"Skill id changed on disk for '{skill_id}'; refresh discovery."
             )
         return instructions
+
+    def load_resources(
+        self, skill_id: str, include_disabled: bool = False
+    ) -> dict[str, str]:
+        """Load bounded Markdown resources from an enabled, validated skill."""
+        metadata, skill_path = self._find_skill_path(skill_id)
+        if not metadata.enabled and not include_disabled:
+            raise SkillError(f"Skill '{skill_id}' is disabled.")
+
+        current_metadata, _ = _read_package(skill_path)
+        if current_metadata.id != skill_id:
+            raise SkillValidationError(
+                f"Skill id changed on disk for '{skill_id}'; refresh discovery."
+            )
+        root = skill_path.resolve()
+        pending = [skill_path]
+        resource_paths: list[tuple[str, Path]] = []
+        while pending:
+            current = pending.pop()
+            try:
+                entries = sorted(os.scandir(current), key=lambda entry: entry.name.casefold())
+            except OSError as error:
+                raise SkillValidationError(
+                    f"Could not inspect skill resources in {current}: {error}"
+                ) from error
+            for entry in entries:
+                path = Path(entry.path)
+                if _is_link(path):
+                    raise SkillValidationError(
+                        f"Symlinks are not allowed in skill resources: {path}"
+                    )
+                try:
+                    relative = path.resolve().relative_to(root)
+                    is_directory = entry.is_dir(follow_symlinks=False)
+                    is_regular_file = entry.is_file(follow_symlinks=False)
+                except (OSError, ValueError) as error:
+                    raise SkillValidationError(
+                        f"Skill resource escapes or cannot be inspected: {path}"
+                    ) from error
+                if is_directory:
+                    pending.append(path)
+                elif (
+                    is_regular_file
+                    and path.name.casefold() != "skill.md"
+                    and path.suffix.casefold() == ".md"
+                ):
+                    resource_paths.append((relative.as_posix(), path))
+
+        resource_paths.sort(key=lambda item: item[0].casefold())
+        if len(resource_paths) > _MAX_RESOURCES:
+            raise SkillValidationError(
+                f"Skill '{skill_id}' has more than {_MAX_RESOURCES} Markdown resources."
+            )
+
+        resources: dict[str, str] = {}
+        for relative, path in resource_paths:
+            try:
+                if path.stat(follow_symlinks=False).st_size > _MAX_RESOURCE_BYTES:
+                    raise SkillValidationError(
+                        f"Markdown resource exceeds {_MAX_RESOURCE_BYTES} bytes: "
+                        f"{relative}"
+                    )
+                resolved = path.resolve()
+                resolved.relative_to(root)
+                if _is_link(path) or not path.is_file():
+                    raise SkillValidationError(
+                        f"Markdown resource is not a regular file: {relative}"
+                    )
+                resources[relative] = path.read_text(encoding="utf-8")
+            except SkillValidationError:
+                raise
+            except (OSError, UnicodeError, ValueError) as error:
+                raise SkillValidationError(
+                    f"Could not safely read Markdown resource '{relative}': {error}"
+                ) from error
+        return resources
 
     def enable_skill(
         self, skill_id: str, approve_permissions: bool = False

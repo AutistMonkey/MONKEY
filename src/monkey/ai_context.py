@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-import logging
 from dataclasses import dataclass
+from html import escape
+import logging
 
 from monkey.ai_provider import ChatMessage
 from monkey.module_registry import ModuleLifecycleState, ModuleRegistry
@@ -66,17 +67,45 @@ class ContextBuilder:
                 continue
             if remaining <= 0:
                 break
+            separator_chars = 1 if active_skills else 0
             opening = (
                 f"<skill id={skill.id!r} name={skill.name!r} "
                 f"description={skill.description!r}>\n"
             )
             suffix = "\n</skill>\n"
-            instruction_budget = remaining - len(opening) - len(suffix)
+            instruction_budget = (
+                remaining - separator_chars - len(opening) - len(suffix)
+            )
             if instruction_budget < 0:
                 break
             section = opening + instructions[:instruction_budget] + suffix
             active_skills.append(section)
-            remaining -= len(section)
+            remaining -= len(section) + separator_chars
+            if remaining <= 0:
+                break
+
+            try:
+                resources = self._skill_manager.load_resources(skill.id)
+            except Exception:
+                _LOGGER.exception("Skipping unavailable skill resources: %s", skill.id)
+                continue
+            for filename, resource_text in resources.items():
+                if remaining <= 0:
+                    break
+                separator_chars = 1 if active_skills else 0
+                opening = (
+                    f"<skill_resource id={skill.id!r} "
+                    f'filename="{escape(filename, quote=True)}" untrusted=true>\n'
+                )
+                suffix = "\n</skill_resource>\n"
+                resource_budget = (
+                    remaining - separator_chars - len(opening) - len(suffix)
+                )
+                if resource_budget <= 0:
+                    break
+                section = opening + resource_text[:resource_budget] + suffix
+                active_skills.append(section)
+                remaining -= len(section) + separator_chars
 
         active_modules = []
         if self._module_registry is not None:

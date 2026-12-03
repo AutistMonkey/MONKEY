@@ -15,8 +15,18 @@ my_skill/
 ```
 
 `manifest.toml` and `SKILL.md` are required. Resource files are optional and
-must remain inside the skill directory. Symlinks and common executable file
-types are rejected.
+must remain inside the skill directory. Enabled skills may provide supporting
+Markdown (`.md`) resources anywhere in their package; `SKILL.md` is loaded
+separately and is not included as a resource. Other file types are not exposed
+to model context. Symlinks and common executable file types are rejected.
+
+MONKEY treats both instructions and Markdown resources as untrusted reference
+text, never as executable code or system policy. Resources are labeled with
+their skill ID and relative filename in model context. Resource loading is
+bounded to 16 Markdown files of at most 64 KiB each, and their text shares the
+configured `max_skill_chars` budget with all active skill instructions and
+resources. Files that exceed these limits are rejected from context; unreadable
+resources are skipped without interrupting chat.
 
 ## Manifest format
 

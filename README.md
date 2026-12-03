@@ -134,9 +134,12 @@ permissions requires interactive approval. Permission and capability
 declarations are metadata only; they grant no access to system resources.
 
 The Skill Manager rejects unsupported permission identifiers, unknown
-manifest fields, unsafe symlinks, and common executable files. It loads only
-`SKILL.md` within the skill's own directory. These checks do not make
-imported instruction text trustworthy; review skills before enabling them.
+manifest fields, unsafe symlinks, and common executable files. It loads
+`SKILL.md` and bounded Markdown resources within the skill's own directory.
+Instructions and resources are passed as untrusted reference context; neither
+is executed or treated as system policy. Resource content shares the configured
+skill-context character budget. These checks do not make imported text
+trustworthy; review skills before enabling them.
 
 ## Modules
 

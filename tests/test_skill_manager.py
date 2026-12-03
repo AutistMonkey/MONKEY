@@ -165,6 +165,187 @@ def test_disabled_skills_are_not_active_or_loadable_by_default(
     assert manager.load_instructions("sample_skill", include_disabled=True)
 
 
+def test_loads_all_four_internal_comms_markdown_examples(tmp_path: Path) -> None:
+    skill_dir = create_skill(tmp_path / "available" / "internal_comms", "internal_comms")
+    examples = skill_dir / "examples"
+    examples.mkdir()
+    filenames = (
+        "3p-updates.md",
+        "company-newsletter.md",
+        "faq-answers.md",
+        "general-comms.md",
+    )
+    for filename in filenames:
+        (examples / filename).write_text(f"# {filename}\nReference text.\n", encoding="utf-8")
+    (skill_dir / "SKILL.md").write_text("# Main instructions", encoding="utf-8")
+    (examples / "private.txt").write_text("Not Markdown.", encoding="utf-8")
+
+    manager = manager_for(tmp_path, skill_dir.parent)
+    manager.enable_skill("internal_comms")
+    resources = manager.load_resources("internal_comms")
+
+    assert tuple(resources) == tuple(f"examples/{filename}" for filename in filenames)
+    assert all("Reference text." in resource for resource in resources.values())
+    assert all("SKILL.md" not in name for name in resources)
+    assert "private.txt" not in resources
+
+
+def test_disabled_skill_resources_are_not_loadable_by_default(tmp_path: Path) -> None:
+    skill_dir = create_skill(tmp_path / "available" / "sample")
+    (skill_dir / "examples.md").write_text("Reference.", encoding="utf-8")
+    manager = manager_for(tmp_path, skill_dir.parent)
+
+    with pytest.raises(SkillError, match="disabled"):
+        manager.load_resources("sample_skill")
+    assert manager.load_resources("sample_skill", include_disabled=True) == {
+        "examples.md": "Reference."
+    }
+
+
+def test_resource_loader_rejects_path_traversal_and_symlinks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    skill_dir = create_skill(tmp_path / "available" / "sample")
+    resources_dir = skill_dir / "resources"
+    resources_dir.mkdir()
+    outside = tmp_path / "outside.md"
+    outside.write_text("outside", encoding="utf-8")
+    manager = manager_for(tmp_path, skill_dir.parent)
+    manager.enable_skill("sample_skill")
+
+    with pytest.raises(SkillNotFoundError, match="Invalid skill id"):
+        manager.load_resources("../outside")
+
+    link = resources_dir / "escape.md"
+    try:
+        link.symlink_to(outside)
+    except (OSError, NotImplementedError):
+        link.write_text("simulated link", encoding="utf-8")
+        original_is_symlink = Path.is_symlink
+        monkeypatch.setattr(
+            Path,
+            "is_symlink",
+            lambda path: path == link or original_is_symlink(path),
+        )
+    with pytest.raises((SkillValidationError, SkillNotFoundError)):
+        manager.load_resources("sample_skill")
+    assert any("Symlinks are not allowed" in issue.message for issue in manager.discovery_issues)
+
+
+def test_resource_loader_rejects_native_directory_symlink_escape(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    skill_dir = create_skill(tmp_path / "available" / "sample")
+    resources_dir = skill_dir / "resources"
+    resources_dir.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "external.md").write_text(
+        "External content must never be loaded.", encoding="utf-8"
+    )
+    manager = manager_for(tmp_path, skill_dir.parent)
+    manager.enable_skill("sample_skill")
+    link = resources_dir / "external"
+    try:
+        link.symlink_to(outside, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("Native directory symlink creation is unavailable.")
+    external_file = link / "external.md"
+    original_read_text = Path.read_text
+
+    def reject_external_read(path: Path, *args: object, **kwargs: object) -> str:
+        if path == external_file:
+            pytest.fail("The external Markdown resource was read.")
+        return original_read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", reject_external_read)
+
+    with pytest.raises((SkillValidationError, SkillNotFoundError)):
+        manager.load_resources("sample_skill")
+
+    assert any("Symlinks are not allowed" in issue.message for issue in manager.discovery_issues)
+    assert "External content must never be loaded." not in repr(
+        manager.discovery_issues
+    )
+
+
+def test_resource_loader_rejects_simulated_directory_symlink_escape(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    skill_dir = create_skill(tmp_path / "available" / "sample")
+    resources_dir = skill_dir / "resources"
+    resources_dir.mkdir()
+    external = tmp_path / "outside"
+    external.mkdir()
+    (external / "external.md").write_text(
+        "External content must never be loaded.", encoding="utf-8"
+    )
+    manager = manager_for(tmp_path, skill_dir.parent)
+    manager.enable_skill("sample_skill")
+    simulated_link = resources_dir / "external"
+    simulated_link.mkdir()
+    (simulated_link / "external.md").write_text(
+        "External content must never be loaded.", encoding="utf-8"
+    )
+    original_is_symlink = Path.is_symlink
+    monkeypatch.setattr(
+        Path,
+        "is_symlink",
+        lambda path: path == simulated_link or original_is_symlink(path),
+    )
+    external_file = simulated_link / "external.md"
+    original_read_text = Path.read_text
+
+    def reject_external_read(path: Path, *args: object, **kwargs: object) -> str:
+        if path == external_file:
+            pytest.fail("The external Markdown resource was read.")
+        return original_read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", reject_external_read)
+
+    with pytest.raises((SkillValidationError, SkillNotFoundError)):
+        manager.load_resources("sample_skill")
+
+    assert any("Symlinks are not allowed" in issue.message for issue in manager.discovery_issues)
+    assert "External content must never be loaded." not in repr(
+        manager.discovery_issues
+    )
+
+
+def test_resource_loader_never_loads_directory_named_markdown(tmp_path: Path) -> None:
+    skill_dir = create_skill(tmp_path / "available" / "sample")
+    non_regular = skill_dir / "resources.md"
+    non_regular.mkdir()
+    manager = manager_for(tmp_path, skill_dir.parent)
+    manager.enable_skill("sample_skill")
+
+    resources = manager.load_resources("sample_skill")
+
+    assert "resources.md" not in resources
+    assert resources == {}
+
+
+def test_resource_loader_enforces_per_resource_size_limit(tmp_path: Path) -> None:
+    skill_dir = create_skill(tmp_path / "available" / "sample")
+    (skill_dir / "large.md").write_text("x" * (64 * 1024 + 1), encoding="utf-8")
+    manager = manager_for(tmp_path, skill_dir.parent)
+    manager.enable_skill("sample_skill")
+
+    with pytest.raises(SkillValidationError, match="exceeds"):
+        manager.load_resources("sample_skill")
+
+
+def test_resource_loader_enforces_resource_count_limit(tmp_path: Path) -> None:
+    skill_dir = create_skill(tmp_path / "available" / "sample")
+    for index in range(17):
+        (skill_dir / f"resource-{index:02}.md").write_text("Reference.", encoding="utf-8")
+    manager = manager_for(tmp_path, skill_dir.parent)
+    manager.enable_skill("sample_skill")
+
+    with pytest.raises(SkillValidationError, match="more than 16"):
+        manager.load_resources("sample_skill")
+
+
 def test_enable_disable_state_persists_across_manager_instances(
     tmp_path: Path,
 ) -> None:

@@ -149,3 +149,16 @@ columns without changing existing rows. Existing
 `profile_skills` rows are retained as legacy rows without an import version or
 inferred category. This milestone does not discover jobs, evaluate candidates,
 or expose job/application operations.
+
+The local job repository provides validated add, get, list/search, and update
+methods over the existing `jobs` table; these methods are not exposed through
+the CLI or AI tools yet. URL matching normalizes host/scheme case, default
+ports, trailing slashes, and recognized tracking parameters such as `utm_*`
+and click IDs. Other query parameters and fragments remain significant, and
+the originally supplied URL and description are preserved.
+
+Updates use high-resolution UTC timestamps. For optional fields, pass `None`
+to `update_job()` to clear the stored value. Empty values are not interpreted
+as a clear request; an empty description is retained as an empty description.
+Non-text legacy URL values are left unchanged in SQLite, omitted as URLs when
+returned, and ignored during URL matching.

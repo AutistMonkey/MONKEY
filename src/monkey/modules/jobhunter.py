@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from monkey.module_registry import ModuleHealth
+from monkey.modules.jobhunter_jobs import JobRepository
 from monkey.modules.jobhunter_profile import (
     MAX_PROFILE_BYTES,
     PARSER_VERSION,
@@ -317,7 +318,7 @@ class ProfileImportResult:
 
 
 class JobHunter:
-    """Provide JobHunter's local profile template and SQLite storage foundation."""
+    """Provide JobHunter's local profile and job storage."""
 
     module_id = "jobhunter"
     name = "JobHunter"
@@ -331,6 +332,7 @@ class JobHunter:
         self._profile_path = self._storage_dir / "candidate_profile.md"
         self._database_path = self._storage_dir / "jobhunter.sqlite3"
         self._connection: sqlite3.Connection | None = None
+        self._job_repository: JobRepository | None = None
 
     @property
     def profile_path(self) -> Path:
@@ -341,6 +343,13 @@ class JobHunter:
     def database_path(self) -> Path:
         """Return the module-owned SQLite database path."""
         return self._database_path
+
+    @property
+    def job_repository(self) -> JobRepository:
+        """Return the job repository while the module is initialized."""
+        if self._job_repository is None:
+            raise RuntimeError("JobHunter is not initialized.")
+        return self._job_repository
 
     def initialize(self) -> None:
         """Create local storage and initialize the versioned SQLite schema."""
@@ -362,11 +371,13 @@ class JobHunter:
                 connection.close()
             raise
         self._connection = connection
+        self._job_repository = JobRepository(connection)
 
     def shutdown(self) -> None:
         """Close the module-owned database connection."""
         connection = self._connection
         self._connection = None
+        self._job_repository = None
         if connection is not None:
             connection.close()
 

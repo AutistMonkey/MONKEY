@@ -163,8 +163,10 @@ module-owned SQLite database is initialized only when enabled. Use
 `jobhunter profile preview` to review a deterministic import from the fixed
 `jobhunter/candidate_profile.md` file, then `jobhunter profile import` to
 review and explicitly confirm it. Imports are versioned, preserve the full
-Markdown source, and do not call the model. Job discovery, evaluation, and
-application-management operations are not implemented yet.
+Markdown source, and do not call the model. A local job repository foundation
+supports validated job records but is not yet exposed through the CLI or AI
+tools. Job discovery, evaluation, and application-management operations are
+not implemented yet.
 
 See the [module-authoring guide](docs/module-authoring.md) for the interface,
 lifecycle states, and explicit registration pattern. The registry persists

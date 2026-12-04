@@ -211,6 +211,148 @@ def test_jobhunter_cli_profile_import_requires_explicit_confirmation(
         assert any("Profile imported as version" in line for line in output)
 
 
+def test_jobhunter_jobs_cli_crud_search_and_persistence(
+    tmp_path: Path,
+) -> None:
+    commands = iter(
+        [
+            "modules enable jobhunter",
+            (
+                'jobhunter jobs add --title "Senior Data Engineer" '
+                '--employer "Example Corp" --location "New York" '
+                '--country "United States" '
+                '--url "https://Jobs.Example/Posting/42" '
+                '--description "Build ETL pipelines.\nUse Python and SQL." '
+                '--posted-at 2026-12-01 --deadline 2026-12-31'
+            ),
+            "jobhunter jobs list",
+            "jobhunter jobs search Python",
+            "jobhunter jobs show 1",
+            'jobhunter jobs update 1 --title "Principal Data Engineer" '
+            "--location none",
+            "jobhunter jobs show 1",
+            "exit",
+        ]
+    )
+    output: list[str] = []
+
+    assert run_cli(
+        AppConfig(data_dir=tmp_path),
+        input_fn=lambda _prompt: next(commands),
+        output_fn=output.append,
+    ) == 0
+
+    combined = "\n".join(output)
+    assert "Job added with ID 1." in combined
+    assert "Senior Data Engineer" in combined
+    assert "Example Corp" in combined
+    assert "https://Jobs.Example/Posting/42" in combined
+    assert "Build ETL pipelines.\nUse Python and SQL." in combined
+    assert "1 saved job(s):" in combined
+    assert "Job 1 updated." in combined
+    assert "Principal Data Engineer" in combined
+    assert "Location: (none)" in combined
+
+    with sqlite3.connect(tmp_path / "jobhunter" / "jobhunter.sqlite3") as connection:
+        row = connection.execute(
+            """
+            SELECT title, employer, location, country, url, description,
+                   posted_at, deadline
+            FROM jobs WHERE job_id = 1
+            """
+        ).fetchone()
+    assert row == (
+        "Principal Data Engineer",
+        "Example Corp",
+        None,
+        "United States",
+        "https://Jobs.Example/Posting/42",
+        "Build ETL pipelines.\nUse Python and SQL.",
+        "2026-12-01",
+        "2026-12-31",
+    )
+
+
+def test_jobhunter_jobs_cli_requires_active_module(tmp_path: Path) -> None:
+    output: list[str] = []
+    commands = iter(["jobhunter jobs list", "exit"])
+
+    assert run_cli(
+        AppConfig(data_dir=tmp_path),
+        input_fn=lambda _prompt: next(commands),
+        output_fn=output.append,
+    ) == 0
+
+    assert any("JobHunter is inactive." in line for line in output)
+    assert not (tmp_path / "jobhunter").exists()
+
+
+def test_jobhunter_jobs_without_action_displays_usage(
+    tmp_path: Path,
+) -> None:
+    commands = iter(["jobhunter jobs", "exit"])
+    output: list[str] = []
+
+    assert run_cli(
+        AppConfig(data_dir=tmp_path),
+        input_fn=lambda _prompt: next(commands),
+        output_fn=output.append,
+    ) == 0
+
+    assert any(line.startswith("Usage: jobhunter jobs add") for line in output)
+
+
+def test_jobhunter_jobs_cli_rejects_commands_after_module_is_disabled(
+    tmp_path: Path,
+) -> None:
+    commands = iter(
+        [
+            "modules enable jobhunter",
+            "modules disable jobhunter",
+            "jobhunter jobs list",
+            "exit",
+        ]
+    )
+    output: list[str] = []
+
+    assert run_cli(
+        AppConfig(data_dir=tmp_path),
+        input_fn=lambda _prompt: next(commands),
+        output_fn=output.append,
+    ) == 0
+
+    assert any("JobHunter is inactive." in line for line in output)
+    assert any("Module 'jobhunter' is disabled." in line for line in output)
+
+
+def test_jobhunter_jobs_cli_reports_validation_and_missing_record(
+    tmp_path: Path,
+) -> None:
+    commands = iter(
+        [
+            "modules enable jobhunter",
+            'jobhunter jobs add --title "" --employer Example',
+            "jobhunter jobs show 99",
+            "jobhunter jobs search '   '",
+            "jobhunter jobs update 99 --title Missing",
+            "exit",
+        ]
+    )
+    output: list[str] = []
+
+    assert run_cli(
+        AppConfig(data_dir=tmp_path),
+        input_fn=lambda _prompt: next(commands),
+        output_fn=output.append,
+    ) == 0
+
+    assert any("JobHunter jobs error:" in line for line in output)
+    assert any("No saved job found with ID 99." in line for line in output)
+    assert not any("Traceback" in line for line in output)
+    with sqlite3.connect(tmp_path / "jobhunter" / "jobhunter.sqlite3") as connection:
+        assert connection.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 0
+
+
 def test_cli_model_configuration_and_ollama_listing(
     tmp_path: Path, monkeypatch: object
 ) -> None:

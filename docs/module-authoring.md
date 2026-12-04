@@ -147,12 +147,28 @@ Schema version 3 migrates version 1 and version 2 databases transactionally.
 The version 2 migration adds optional education qualification and field-of-study
 columns without changing existing rows. Existing
 `profile_skills` rows are retained as legacy rows without an import version or
-inferred category. This milestone does not discover jobs, evaluate candidates,
-or expose job/application operations.
+inferred category. This milestone does not discover jobs or evaluate
+candidates.
 
 The local job repository provides validated add, get, list/search, and update
-methods over the existing `jobs` table; these methods are not exposed through
-the CLI or AI tools yet. URL matching normalizes host/scheme case, default
+methods over the existing `jobs` table. When JobHunter is active, the CLI
+exposes these methods through `jobhunter jobs add`, `list`, `search`, `show`,
+and `update`; it does not expose them as AI tools. Add/update values can be
+quoted with shell-style quotes. List/search accept `--source`, `--country`,
+`--limit`, and `--offset`; search takes the query text after `search`.
+`show` and `update` take the numeric job ID. Use `--description "..."` to
+provide a description; displayed records include the complete description.
+
+For example:
+
+```text
+jobhunter jobs add --title "Data Engineer" --employer "Example Corp" --description "Build data pipelines."
+jobhunter jobs search Python --country France
+jobhunter jobs update 1 --deadline none --description none
+```
+
+In `update`, the literal value `none` clears an optional field. Omitting a
+field leaves it unchanged. URL matching normalizes host/scheme case, default
 ports, trailing slashes, and recognized tracking parameters such as `utm_*`
 and click IDs. Other query parameters and fragments remain significant, and
 the originally supplied URL and description are preserved.

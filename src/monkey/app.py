@@ -1,7 +1,9 @@
 """MONKEY application lifecycle and command-line interface."""
 
+import argparse
 import logging
 import sqlite3
+import shlex
 import sys
 from collections.abc import Callable
 from dataclasses import replace
@@ -21,6 +23,10 @@ from monkey.modules.jobhunter import (
     ProfileImportError,
     ProfileImportPreview,
 )
+from monkey.modules.jobhunter_jobs import (
+    JobIdentityConflictError,
+    JobRecord,
+)
 from monkey.ollama_provider import OllamaProvider
 from monkey.skill_manager import (
     SkillError,
@@ -39,6 +45,7 @@ _HELP = (
     "Commands: help, status, exit, "
     "skills list|show|enable|disable, modules list|show|enable|disable, "
     "jobhunter profile preview|import, "
+    "jobhunter jobs add|list|search|show|update, "
     "chat, ollama status|models, model show|set <name>"
 )
 
@@ -94,7 +101,7 @@ def run_cli(
                     output_fn(f"Module registry error: {error}")
                     continue
             _run_jobhunter_command(
-                command,
+                raw_command,
                 module_registry,
                 input_fn,
                 output_fn,
@@ -392,14 +399,29 @@ def _run_jobhunter_command(
     input_fn: Callable[[str], str],
     output_fn: Callable[[str], None],
 ) -> None:
-    parts = command.split()
-    if parts != ["jobhunter", "profile", "preview"] and parts != [
-        "jobhunter",
-        "profile",
-        "import",
-    ]:
+    try:
+        parts = shlex.split(command)
+    except ValueError as error:
+        output_fn(f"JobHunter command error: {_safe_cli_text(str(error))}")
+        return
+    command_words = [part.casefold() for part in parts[:3]]
+    if command_words[:2] == ["jobhunter", "jobs"]:
+        if len(parts) == 2:
+            _display_jobhunter_jobs_usage(output_fn)
+            return
+        _run_jobhunter_jobs_command(
+            [parts[2].casefold(), *parts[3:]],
+            registry,
+            output_fn,
+        )
+        return
+    if command_words not in (
+        ["jobhunter", "profile", "preview"],
+        ["jobhunter", "profile", "import"],
+    ) or len(parts) != 3:
         output_fn(
-            "Usage: jobhunter profile preview | jobhunter profile import"
+            "Usage: jobhunter profile preview | jobhunter profile import | "
+            "jobhunter jobs add|list|search|show|update"
         )
         return
 
@@ -432,7 +454,7 @@ def _run_jobhunter_command(
         return
 
     _display_profile_import_preview(preview, output_fn)
-    if parts[2] == "preview":
+    if command_words[2] == "preview":
         return
     if preview.unchanged:
         return
@@ -465,6 +487,250 @@ def _run_jobhunter_command(
         output_fn(f"Previously imported profile version {result.import_id} restored.")
     else:
         output_fn(f"Profile imported as version {result.import_id}.")
+
+
+class _JobHunterArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        raise ValueError(message)
+
+
+def _run_jobhunter_jobs_command(
+    arguments: list[str],
+    registry: ModuleRegistry,
+    output_fn: Callable[[str], None],
+) -> None:
+    if not arguments:
+        _display_jobhunter_jobs_usage(output_fn)
+        return
+
+    parser = _JobHunterArgumentParser(prog="jobhunter jobs", add_help=False)
+    subparsers = parser.add_subparsers(dest="action", required=True)
+    add_parser = subparsers.add_parser("add", add_help=False)
+    add_parser.add_argument("--title", required=True)
+    add_parser.add_argument("--employer", required=True)
+    add_parser.add_argument("--source", default="manual")
+    add_parser.add_argument("--source-id")
+    _add_job_optional_arguments(add_parser)
+
+    list_parser = subparsers.add_parser("list", add_help=False)
+    _add_job_list_arguments(list_parser)
+
+    search_parser = subparsers.add_parser("search", add_help=False)
+    search_parser.add_argument("query", nargs="+")
+    _add_job_list_arguments(search_parser)
+
+    show_parser = subparsers.add_parser("show", add_help=False)
+    show_parser.add_argument("job_id", type=int)
+
+    update_parser = subparsers.add_parser("update", add_help=False)
+    update_parser.add_argument("job_id", type=int)
+    update_parser.add_argument(
+        "--title",
+        default=argparse.SUPPRESS,
+    )
+    update_parser.add_argument(
+        "--employer",
+        default=argparse.SUPPRESS,
+    )
+    _add_job_optional_arguments(update_parser, suppress_defaults=True)
+
+    try:
+        parsed = parser.parse_args(arguments)
+        if parsed.action == "update":
+            changes = {
+                name.replace("-", "_"): _parse_clear_value(value)
+                for name, value in vars(parsed).items()
+                if name in {
+                    "title",
+                    "employer",
+                    "location",
+                    "country",
+                    "url",
+                    "description",
+                    "posted_at",
+                    "deadline",
+                }
+            }
+            if not changes:
+                raise ValueError("update requires at least one field option.")
+        if parsed.action in {"list", "search"}:
+            filters = {
+                "source": parsed.source,
+                "country": parsed.country,
+                "limit": parsed.limit,
+                "offset": parsed.offset,
+            }
+        status = registry.get_status("jobhunter", check_health=False)
+        if status.state is not ModuleLifecycleState.ACTIVE:
+            output_fn(
+                "JobHunter is inactive. Run 'modules enable jobhunter' first."
+            )
+            return
+        module = registry.get_module("jobhunter")
+        if not isinstance(module, JobHunter):
+            output_fn("JobHunter error: the registered module has an invalid type.")
+            return
+
+        repository = module.job_repository
+        if parsed.action == "add":
+            result = repository.add_job(
+                title=parsed.title,
+                employer=parsed.employer,
+                source=parsed.source,
+                source_job_id=parsed.source_id,
+                **{
+                    name: _parse_clear_value(getattr(parsed, name))
+                    for name in (
+                        "location",
+                        "country",
+                        "url",
+                        "description",
+                        "posted_at",
+                        "deadline",
+                    )
+                },
+            )
+            if result.created:
+                output_fn(f"Job added with ID {result.job.job_id}.")
+            else:
+                output_fn(
+                    "Job already exists; the saved record was not changed "
+                    f"(matched by {', '.join(result.duplicate_by)})."
+                )
+            _display_job_record(result.job, output_fn)
+        elif parsed.action in {"list", "search"}:
+            if parsed.action == "search":
+                jobs = repository.search_jobs(
+                    " ".join(parsed.query),
+                    **filters,
+                )
+            else:
+                jobs = repository.list_jobs(**filters)
+            if not jobs:
+                output_fn("No saved jobs found.")
+            else:
+                output_fn(f"{len(jobs)} saved job(s):")
+                for job in jobs:
+                    _display_job_record(job, output_fn)
+        elif parsed.action == "show":
+            job = repository.get_job(parsed.job_id)
+            if job is None:
+                output_fn(f"No saved job found with ID {parsed.job_id}.")
+            else:
+                _display_job_record(job, output_fn)
+        elif parsed.action == "update":
+            job = repository.update_job(parsed.job_id, **changes)
+            if job is None:
+                output_fn(f"No saved job found with ID {parsed.job_id}.")
+            else:
+                output_fn(f"Job {job.job_id} updated.")
+                _display_job_record(job, output_fn)
+    except (ModuleRegistryError, RuntimeError) as error:
+        output_fn(f"JobHunter error: {_safe_cli_text(str(error))}")
+    except (
+        JobIdentityConflictError,
+        ValueError,
+        TypeError,
+        sqlite3.Error,
+        OSError,
+    ) as error:
+        output_fn(f"JobHunter jobs error: {_safe_cli_text(str(error))}")
+
+
+def _add_job_optional_arguments(
+    parser: argparse.ArgumentParser,
+    *,
+    suppress_defaults: bool = False,
+) -> None:
+    default: object = argparse.SUPPRESS if suppress_defaults else None
+    for option in (
+        "location",
+        "country",
+        "url",
+        "description",
+        "posted-at",
+        "deadline",
+    ):
+        parser.add_argument(
+            f"--{option}",
+            dest=option.replace("-", "_"),
+            default=default,
+        )
+
+
+def _add_job_list_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--source")
+    parser.add_argument("--country")
+    parser.add_argument("--limit", type=int, default=50)
+    parser.add_argument("--offset", type=int, default=0)
+
+
+def _parse_clear_value(value: str | None) -> str | None:
+    if value is not None and value.casefold() == "none":
+        return None
+    return value
+
+
+def _display_jobhunter_jobs_usage(
+    output_fn: Callable[[str], None],
+) -> None:
+    output_fn(
+        "Usage: jobhunter jobs add --title TEXT --employer TEXT "
+        "[--source ID] [--source-id ID] [--location TEXT] [--country TEXT] "
+        "[--url URL] [--description TEXT] [--posted-at DATE] [--deadline DATE]"
+    )
+    output_fn(
+        "       jobhunter jobs list|search [QUERY] [--source ID] "
+        "[--country TEXT] [--limit N] [--offset N]"
+    )
+    output_fn("       jobhunter jobs show ID")
+    output_fn(
+        "       jobhunter jobs update ID [--title TEXT] [--employer TEXT] "
+        "[--location TEXT|none] [--country TEXT|none] [--url URL|none] "
+        "[--description TEXT|none] [--posted-at DATE|none] [--deadline DATE|none]"
+    )
+    output_fn("Use the value 'none' to clear an optional field during update.")
+
+
+def _display_job_record(
+    job: JobRecord,
+    output_fn: Callable[[str], None],
+) -> None:
+    fields = (
+        ("ID", job.job_id),
+        ("Title", job.title),
+        ("Employer", job.employer),
+        ("Source", job.source),
+        ("Source ID", job.source_job_id),
+        ("Location", job.location),
+        ("Country", job.country),
+        ("URL", job.url),
+        ("Posted", job.posted_at),
+        ("Deadline", job.deadline),
+        ("Created", job.created_at),
+        ("Updated", job.updated_at),
+    )
+    lines = [
+        f"{label}: {_safe_cli_text(str(value)) if value is not None else '(none)'}"
+        for label, value in fields
+    ]
+    description = job.description
+    if description is not None:
+        lines.append("Description:")
+        lines.append(_safe_cli_multiline_text(description))
+    else:
+        lines.append("Description: (none)")
+    output_fn("\n".join(lines))
+
+
+def _safe_cli_multiline_text(value: str) -> str:
+    """Keep normal description line breaks while escaping other controls."""
+    return "".join(
+        character
+        if character in "\n\t" or character.isprintable()
+        else f"\\u{ord(character):04x}"
+        for character in value
+    )
 
 
 def _display_profile_import_preview(

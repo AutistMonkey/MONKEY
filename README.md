@@ -164,9 +164,12 @@ module-owned SQLite database is initialized only when enabled. Use
 `jobhunter/candidate_profile.md` file, then `jobhunter profile import` to
 review and explicitly confirm it. Imports are versioned, preserve the full
 Markdown source, and do not call the model. A local job repository foundation
-supports validated job records but is not yet exposed through the CLI or AI
-tools. Job discovery, evaluation, and application-management operations are
-not implemented yet.
+supports validated job records through `jobhunter jobs add|list|search|show|update`
+when the module is active. These commands use the repository directly and are
+not exposed as AI tools. Use `none` as an explicit optional-field clear value
+with `jobhunter jobs update`; full descriptions are shown by the job commands.
+Job discovery, evaluation, and application-management operations are not
+implemented yet.
 
 See the [module-authoring guide](docs/module-authoring.md) for the interface,
 lifecycle states, and explicit registration pattern. The registry persists
@@ -175,7 +178,7 @@ were previously enabled; transient lifecycle states are not persisted.
 
 The current scope does not include GitHub skill downloads, persistent
 conversation history, arbitrary tool execution, real hardware monitoring,
-JobHunter operations, job discovery, or application workflows.
+JobHunter AI operations, job discovery, or application workflows.
 
 See [ROADMAP.md](ROADMAP.md) for milestone status and known limitations.
 

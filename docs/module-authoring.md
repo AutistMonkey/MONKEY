@@ -153,11 +153,18 @@ candidates.
 The local job repository provides validated add, get, list/search, and update
 methods over the existing `jobs` table. When JobHunter is active, the CLI
 exposes these methods through `jobhunter jobs add`, `list`, `search`, `show`,
-and `update`; it does not expose them as AI tools. Add/update values can be
-quoted with shell-style quotes. List/search accept `--source`, `--country`,
-`--limit`, and `--offset`; search takes the query text after `search`.
-`show` and `update` take the numeric job ID. Use `--description "..."` to
-provide a description; displayed records include the complete description.
+and `update`. The AI tool catalog exposes `jobhunter.add_job`,
+`jobhunter.list_jobs`, `jobhunter.get_job`, and `jobhunter.update_job` only
+while the module is active. Their complete argument JSON Schemas are included
+in model context, while the repository remains responsible for field
+validation and persistence. Every tool call requires explicit user approval;
+the existing one-operation and tool-result size limits still apply.
+
+Add/update CLI values can be quoted with shell-style quotes. List/search accept
+`--source`, `--country`, `--limit`, and `--offset`; search takes the query text
+after `search`. `show` and `update` take the numeric job ID. Use
+`--description "..."` to provide a description; displayed records include the
+complete description.
 
 For example:
 

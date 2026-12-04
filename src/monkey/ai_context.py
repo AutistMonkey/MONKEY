@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from html import escape
 import logging
@@ -121,7 +122,14 @@ class ContextBuilder:
                 _LOGGER.exception("Could not inspect active modules for AI context")
 
         operations_text = "\n".join(
-            f"- {item['operation']}: {item['description']}"
+            f"- {item['operation']}: {item['description']}\n"
+            "  Argument JSON Schema: "
+            + json.dumps(
+                item.get("arguments", {}),
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            )
             for item in self._operations
         ) or "- none"
         untrusted_data = (

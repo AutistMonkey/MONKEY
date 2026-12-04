@@ -38,6 +38,7 @@ from monkey.tooling import (
     ToolExecutor,
     ToolSelection,
     ToolSelector,
+    jobhunter_operations,
     mock_hardware_operations,
 )
 
@@ -200,7 +201,10 @@ def _run_chat(
             logging.getLogger("monkey.ai").exception("Module context is unavailable")
             output_fn(f"Warning: module context unavailable: {error}")
 
-    catalog = ToolCatalog(module_registry, mock_hardware_operations())
+    catalog = ToolCatalog(
+        module_registry,
+        (*mock_hardware_operations(), *jobhunter_operations()),
+    )
     selector = ToolSelector(catalog)
 
     def request_approval(selection: ToolSelection) -> bool:
@@ -219,10 +223,7 @@ def _run_chat(
 
     executor = ToolExecutor(catalog, request_approval)
     operation_descriptions = tuple(
-        {
-            "operation": operation.operation,
-            "description": operation.description,
-        }
+        operation.to_model_schema()
         for operation in catalog.available()
     )
     context_builder = ContextBuilder(

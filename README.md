@@ -165,11 +165,12 @@ module-owned SQLite database is initialized only when enabled. Use
 review and explicitly confirm it. Imports are versioned, preserve the full
 Markdown source, and do not call the model. A local job repository foundation
 supports validated job records through `jobhunter jobs add|list|search|show|update`
-when the module is active. These commands use the repository directly and are
-not exposed as AI tools. Use `none` as an explicit optional-field clear value
-with `jobhunter jobs update`; full descriptions are shown by the job commands.
-Job discovery, evaluation, and application-management operations are not
-implemented yet.
+when the module is active. The AI tool catalog also exposes approved
+`jobhunter.add_job`, `list_jobs`, `get_job`, and `update_job` operations with
+their argument schemas; tool calls require explicit approval. Use `none` as an
+explicit optional-field clear value with `jobhunter jobs update`; full
+descriptions are shown by the job commands. Job discovery, evaluation, and
+application-management operations are not implemented yet.
 
 See the [module-authoring guide](docs/module-authoring.md) for the interface,
 lifecycle states, and explicit registration pattern. The registry persists

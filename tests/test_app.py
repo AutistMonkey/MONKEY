@@ -505,6 +505,103 @@ def test_cli_approval_prompt_shows_operation_and_exact_arguments(
     assert any("These readings are simulated." in line for line in output)
 
 
+@pytest.mark.parametrize(("answer", "expected_jobs", "expected_calls"), [
+    ("n", 0, 1),
+    ("yes", 1, 2),
+])
+def test_cli_jobhunter_tool_schema_and_approval(
+    tmp_path: Path,
+    answer: str,
+    expected_jobs: int,
+    expected_calls: int,
+) -> None:
+    class FakeProvider:
+        model = "qwen-local:latest"
+
+        def __init__(self, _config: AppConfig) -> None:
+            self.calls = 0
+            self.requests: list[ChatRequest] = []
+
+        def is_available(self) -> bool:
+            return True
+
+        def list_models(self) -> list[str]:
+            return [self.model]
+
+        def chat(self, request: ChatRequest) -> ChatResponse:
+            self.calls += 1
+            self.requests.append(request)
+            if self.calls == 1:
+                return ChatResponse(
+                    self.model,
+                    '{"tool_call":{"operation":"jobhunter.add_job",'
+                    '"arguments":{"title":"CaseSensitive Engineer",'
+                    '"employer":"Example Corp","description":"Role details"}}}',
+                )
+            return ChatResponse(self.model, "The posting was saved.")
+
+    commands = iter(
+        [
+            "modules enable jobhunter",
+            "chat",
+            "Please save this job",
+            answer,
+            ":back",
+            "exit",
+        ]
+    )
+    prompts: list[str] = []
+    output: list[str] = []
+    providers: list[FakeProvider] = []
+
+    def factory(config: AppConfig) -> FakeProvider:
+        provider = FakeProvider(config)
+        providers.append(provider)
+        return provider
+
+    def input_fn(prompt: str) -> str:
+        prompts.append(prompt)
+        return next(commands)
+
+    assert run_cli(
+        AppConfig(data_dir=tmp_path, ollama_model="qwen-local:latest"),
+        input_fn=input_fn,
+        output_fn=output.append,
+        provider_factory=factory,
+    ) == 0
+
+    request_context = "\n".join(
+        message.content for message in providers[0].requests[0].messages
+    )
+    assert "jobhunter.add_job" in request_context
+    assert "jobhunter.list_jobs" in request_context
+    assert "jobhunter.get_job" in request_context
+    assert "jobhunter.update_job" in request_context
+    assert '"additionalProperties":false' in request_context
+    assert '"source_job_id"' in request_context
+    assert '"job_id"' in request_context
+    approval_prompt = next(
+        prompt for prompt in prompts if "Approve operation?" in prompt
+    )
+    assert "Operation: jobhunter.add_job" in approval_prompt
+    assert "CaseSensitive Engineer" in approval_prompt
+    assert providers[0].calls == expected_calls
+
+    with sqlite3.connect(tmp_path / "jobhunter" / "jobhunter.sqlite3") as connection:
+        assert connection.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == expected_jobs
+        if expected_jobs:
+            assert connection.execute(
+                "SELECT title, description FROM jobs"
+            ).fetchone() == ("CaseSensitive Engineer", "Role details")
+    if answer == "n":
+        assert any(
+            "Operation cancelled. Nothing was executed." in line
+            for line in output
+        )
+    else:
+        assert any("The posting was saved." in line for line in output)
+
+
 def test_cli_chat_reports_unavailable_provider_without_breaking_commands(
     tmp_path: Path,
 ) -> None:

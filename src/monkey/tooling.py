@@ -14,6 +14,7 @@ from monkey.module_registry import (
     ModuleRegistry,
     ModuleRegistryError,
 )
+from monkey.modules.jobhunter_jobs import JobRecord, JobRepository
 
 _OPERATION_ID = re.compile(r"^[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*$")
 _ARGUMENT_ID = re.compile(r"^[a-z][a-z0-9_]*$")
@@ -35,6 +36,18 @@ class ToolArgument:
     required: bool = True
     description: str = ""
 
+    def to_json_schema(self) -> dict[str, object]:
+        """Return this argument's JSON Schema representation."""
+        value_type: str | list[str]
+        if self.value_type == "string|null":
+            value_type = ["string", "null"]
+        else:
+            value_type = self.value_type
+        return {
+            "type": value_type,
+            "description": self.description,
+        }
+
 
 @dataclass(frozen=True)
 class ToolOperation:
@@ -46,6 +59,27 @@ class ToolOperation:
     arguments: tuple[ToolArgument, ...]
     risk: ToolRisk | str
     invoke: Callable[[object, dict[str, object]], object]
+
+    def to_model_schema(self) -> dict[str, object]:
+        """Describe this explicit operation and its complete argument schema."""
+        properties = {
+            argument.name: argument.to_json_schema()
+            for argument in self.arguments
+        }
+        return {
+            "operation": self.operation,
+            "description": self.description,
+            "arguments": {
+                "type": "object",
+                "properties": properties,
+                "required": [
+                    argument.name
+                    for argument in self.arguments
+                    if argument.required
+                ],
+                "additionalProperties": False,
+            },
+        }
 
 
 @dataclass(frozen=True)
@@ -177,7 +211,14 @@ class ToolCatalog:
         for argument in operation.arguments:
             if (
                 not _ARGUMENT_ID.fullmatch(argument.name)
-                or argument.value_type not in {"string", "integer", "number", "boolean"}
+                or argument.value_type
+                not in {
+                    "string",
+                    "string|null",
+                    "integer",
+                    "number",
+                    "boolean",
+                }
             ):
                 raise ValueError(f"Invalid argument schema for '{argument.name}'.")
             if argument.name in seen:
@@ -262,6 +303,8 @@ class ToolSelector:
 
     @staticmethod
     def _matches_type(value: object, value_type: str) -> bool:
+        if value_type == "string|null":
+            return value is None or isinstance(value, str)
         if value_type == "string":
             return isinstance(value, str)
         if value_type == "integer":
@@ -423,5 +466,146 @@ def mock_hardware_operations() -> tuple[ToolOperation, ...]:
             arguments=(),
             risk=ToolRisk.SAFE_READ_ONLY,
             invoke=read_metrics,
+        ),
+    )
+
+
+def jobhunter_operations() -> tuple[ToolOperation, ...]:
+    """Return JobHunter CRUD operations backed only by its repository."""
+
+    def repository(module: object) -> JobRepository:
+        value = getattr(module, "job_repository", None)
+        if not isinstance(value, JobRepository):
+            raise RuntimeError("JobHunter repository is unavailable.")
+        return value
+
+    def record_result(record: JobRecord | None) -> dict[str, object] | None:
+        if record is None:
+            return None
+        return {
+            "job_id": record.job_id,
+            "source": record.source,
+            "source_job_id": record.source_job_id,
+            "title": record.title,
+            "employer": record.employer,
+            "location": record.location,
+            "country": record.country,
+            "url": record.url,
+            "description": record.description,
+            "posted_at": record.posted_at,
+            "deadline": record.deadline,
+            "created_at": record.created_at,
+            "updated_at": record.updated_at,
+        }
+
+    def add_job(module: object, arguments: dict[str, object]) -> object:
+        result = repository(module).add_job(**arguments)
+        return {
+            "created": result.created,
+            "duplicate_by": list(result.duplicate_by),
+            "job": record_result(result.job),
+        }
+
+    def list_jobs(module: object, arguments: dict[str, object]) -> object:
+        job_repository = repository(module)
+        filters = {
+            name: value
+            for name, value in arguments.items()
+            if name != "query"
+        }
+        query = arguments.get("query")
+        if query is None:
+            records = job_repository.list_jobs(**filters)
+        else:
+            if not isinstance(query, str):
+                raise TypeError("query must be a string or null.")
+            records = job_repository.search_jobs(query, **filters)
+        return [record_result(record) for record in records]
+
+    def get_job(module: object, arguments: dict[str, object]) -> object:
+        job_id = arguments["job_id"]
+        if isinstance(job_id, bool) or not isinstance(job_id, int):
+            raise TypeError("job_id must be an integer.")
+        record = repository(module).get_job(job_id)
+        return record_result(record)
+
+    def update_job(module: object, arguments: dict[str, object]) -> object:
+        changes = {
+            name: value
+            for name, value in arguments.items()
+            if name != "job_id"
+        }
+        if not changes:
+            raise ValueError("At least one job field must be supplied.")
+        job_id = arguments["job_id"]
+        if isinstance(job_id, bool) or not isinstance(job_id, int):
+            raise TypeError("job_id must be an integer.")
+        record = repository(module).update_job(
+            job_id,
+            **changes,
+        )
+        return record_result(record)
+
+    return (
+        ToolOperation(
+            operation="jobhunter.add_job",
+            module_id="jobhunter",
+            description="Add a job posting to the local JobHunter repository.",
+            arguments=(
+                ToolArgument("title", "string", description="Required job title."),
+                ToolArgument("employer", "string", description="Required employer name."),
+                ToolArgument("source", "string", required=False, description="Source identifier; defaults to manual."),
+                ToolArgument("source_job_id", "string|null", required=False, description="External posting ID, if available."),
+                ToolArgument("location", "string|null", required=False, description="Job location, if known."),
+                ToolArgument("country", "string|null", required=False, description="Country, if known."),
+                ToolArgument("url", "string|null", required=False, description="Original posting URL, if available."),
+                ToolArgument("description", "string|null", required=False, description="Original job description."),
+                ToolArgument("posted_at", "string|null", required=False, description="ISO 8601 posting date or date-time."),
+                ToolArgument("deadline", "string|null", required=False, description="ISO 8601 application deadline."),
+            ),
+            risk=ToolRisk.SENSITIVE,
+            invoke=add_job,
+        ),
+        ToolOperation(
+            operation="jobhunter.list_jobs",
+            module_id="jobhunter",
+            description="List or search saved JobHunter postings.",
+            arguments=(
+                ToolArgument("query", "string|null", required=False, description="Optional search text."),
+                ToolArgument("source", "string|null", required=False, description="Optional source identifier filter."),
+                ToolArgument("country", "string|null", required=False, description="Optional country filter."),
+                ToolArgument("limit", "integer", required=False, description="Maximum results, from 1 to 100; defaults to 50."),
+                ToolArgument("offset", "integer", required=False, description="Non-negative result offset; defaults to 0."),
+            ),
+            risk=ToolRisk.SAFE_READ_ONLY,
+            invoke=list_jobs,
+        ),
+        ToolOperation(
+            operation="jobhunter.get_job",
+            module_id="jobhunter",
+            description="Get one saved JobHunter posting by its database ID.",
+            arguments=(
+                ToolArgument("job_id", "integer", description="Positive database job ID."),
+            ),
+            risk=ToolRisk.SAFE_READ_ONLY,
+            invoke=get_job,
+        ),
+        ToolOperation(
+            operation="jobhunter.update_job",
+            module_id="jobhunter",
+            description="Update one saved posting; provide at least one editable field. Use null to clear an optional field.",
+            arguments=(
+                ToolArgument("job_id", "integer", description="Positive database job ID."),
+                ToolArgument("title", "string", required=False, description="Replacement job title."),
+                ToolArgument("employer", "string", required=False, description="Replacement employer name."),
+                ToolArgument("location", "string|null", required=False, description="Replacement location, or null to clear."),
+                ToolArgument("country", "string|null", required=False, description="Replacement country, or null to clear."),
+                ToolArgument("url", "string|null", required=False, description="Replacement original URL, or null to clear."),
+                ToolArgument("description", "string|null", required=False, description="Replacement original description, or null to clear."),
+                ToolArgument("posted_at", "string|null", required=False, description="ISO 8601 posting date or null to clear."),
+                ToolArgument("deadline", "string|null", required=False, description="ISO 8601 deadline or null to clear."),
+            ),
+            risk=ToolRisk.SENSITIVE,
+            invoke=update_job,
         ),
     )
